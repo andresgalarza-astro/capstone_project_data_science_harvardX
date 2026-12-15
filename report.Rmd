@@ -1,0 +1,421 @@
+---
+title: "What Makes an AI Employer Disclose Pay? Predicting Salary Disclosure in Global AI Job Postings"
+subtitle: "HarvardX Data Science Capstone -- Choose Your Own Project"
+author: "Andres Galarza"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 7, fig.height = 4)
+set.seed(2026)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(caret)
+library(randomForest)
+```
+
+# Introduction
+
+## Dataset
+
+This project uses the **Global AI Job Market: Real Jobs & Skills** dataset
+(Ahmad, 2026), published on Kaggle under a CC0 1.0 licence. It contains
+36,250 unique AI, machine-learning and data-science job postings collected
+on 2026-12-03 from 20 applicant tracking systems (ATSs) across 139
+countries. Every record is a real advertisement -- no synthetic rows --
+and carries its original `source_url`. Skills are annotated against a
+controlled taxonomy of 503 skills, and postings are enriched with parsed
+fields for experience, education, employment type and work arrangement.
+
+The main table (`ai_jobs.csv`) has one row per posting with roughly 90
+columns covering the job title and category, employer, location, salary
+fields, experience and education requirements, and skill annotations.
+
+## Goal
+
+Salary is disclosed on only **7.55%** of postings (2,736 of 36,250). The
+dataset's own documentation warns that these are not a random sample:
+pay-transparency law varies by jurisdiction, and USD accounts for 80.6% of
+disclosed salaries while the United States is only 39.3% of postings. This
+raises a natural predictive question the dataset author explicitly
+suggests: *what predicts whether an employer discloses pay at all?*
+
+We therefore model `salary_disclosed` -- a binary outcome indicating that
+the advertisement published a salary figure -- as a function of posting
+metadata: the source ATS platform, job category, seniority, employment
+type, work arrangement, geography (continent and country), education and
+experience requirements, plus binary indicators for the 30 most frequently
+requested skills. Because the outcome is rare, **ROC-AUC** is used as the
+headline metric alongside accuracy, sensitivity, specificity and balanced
+accuracy.
+
+Understanding disclosure matters: disclosed salaries are the raw material
+for every compensation analysis of this market, so knowing which factors
+drive disclosure quantifies the *selection mechanism* that biases any
+salary-based conclusions.
+
+## Key steps
+
+1. Download and load the data; engineer predictors (explicit
+   `"not_stated"` levels, country grouping, skill indicators).
+2. Explore disclosure rates by continent, country and source platform.
+3. Split into an 80% training and 20% test set, stratified on the outcome.
+4. Train three classifiers -- logistic regression, k-nearest neighbours
+   and a class-weighted random forest -- and compare them against a
+   majority-class baseline.
+
+# Methods and Analysis
+
+## Data loading
+
+```{r load-data}
+data_dir <- "data"
+dataset_url <- paste0(
+  "https://www.kaggle.com/api/v1/datasets/download/",
+  "irfanahmad1/global-ai-job-market-real-jobs-and-skills")
+
+jobs_path <- file.path(data_dir, "ai_jobs.csv")
+if (!file.exists(jobs_path)) {
+  dir.create(data_dir, showWarnings = FALSE)
+  zip_path <- file.path(data_dir, "dataset.zip")
+  download.file(dataset_url, zip_path, mode = "wb", quiet = TRUE)
+  unzip(zip_path, exdir = data_dir)
+  file.remove(zip_path)
+}
+
+jobs_raw <- read.csv(jobs_path, stringsAsFactors = FALSE)
+cat("Postings:", nrow(jobs_raw), "\n")
+table(jobs_raw$salary_disclosed, useNA = "ifany")
+```
+
+The outcome is converted to a two-level factor (`no`/`yes`). All 36,250
+postings are used -- unlike salary *amounts*, the disclosure flag itself is
+present on every row.
+
+## Cleaning and feature engineering
+
+Missing values are kept as explicit `"not_stated"` factor levels rather
+than imputed, consistent with the dataset's own philosophy ("missing stays
+missing"). For `experience_min_years`, a missingness indicator is added and
+the numeric field is filled with the median. Countries beyond the ten most
+frequent are collapsed into `"Other"`. The `all_skills` column (a
+semicolon-separated list per posting) is pivoted into binary indicator
+columns for the 30 most frequent skills. Salary-value columns
+(`salary_min`, `salary_max`, `annual_salary_*`, ...) are excluded: they are
+only observable *because* salary was disclosed, so using them would be
+target leakage.
+
+```{r cleaning}
+jobs <- jobs_raw %>%
+  mutate(salary_disclosed = factor(ifelse(salary_disclosed == "true",
+                                          "yes", "no"),
+                                   levels = c("no", "yes")))
+
+na_level <- function(x, level = "not_stated") {
+  x[is.na(x) | x == ""] <- level
+  x
+}
+
+jobs <- jobs %>%
+  mutate(
+    job_category       = factor(job_category),
+    ai_job_type        = factor(ai_job_type),
+    source_platform    = factor(source_platform),
+    seniority_level    = factor(na_level(seniority_level)),
+    employment_type    = factor(na_level(employment_type)),
+    continent          = factor(na_level(continent)),
+    work_arrangement   = factor(work_arrangement),
+    education_minimum  = factor(na_level(education_minimum)),
+    phd_required       = factor(phd_required),
+    is_multi_location  = factor(is_multi_location),
+    experience_missing = factor(is.na(experience_min_years)),
+    experience_min_years = ifelse(is.na(experience_min_years),
+                                  median(experience_min_years, na.rm = TRUE),
+                                  experience_min_years)
+  )
+
+top_countries <- names(head(sort(table(jobs$country_code),
+                                 decreasing = TRUE), 10))
+jobs$country_grp <- factor(ifelse(jobs$country_code %in% top_countries,
+                                  jobs$country_code, "Other"))
+
+skill_counts <- jobs %>%
+  select(job_id, all_skills) %>%
+  separate_rows(all_skills, sep = "; ") %>%
+  filter(all_skills != "")
+
+top_skills <- skill_counts %>%
+  count(all_skills, sort = TRUE) %>%
+  slice_head(n = 30) %>%
+  pull(all_skills)
+
+skill_wide <- skill_counts %>%
+  filter(all_skills %in% top_skills) %>%
+  distinct() %>%
+  mutate(value = 1,
+         all_skills = paste0("skill_", make.names(all_skills))) %>%
+  pivot_wider(names_from = all_skills, values_from = value,
+              values_fill = 0)
+
+model_data <- jobs %>%
+  select(job_id, salary_disclosed, source_platform, job_category,
+         ai_job_type, seniority_level, employment_type, work_arrangement,
+         continent, country_grp, education_minimum, experience_min_years,
+         experience_missing, skill_count, phd_required,
+         is_multi_location) %>%
+  left_join(skill_wide, by = "job_id") %>%
+  mutate(across(starts_with("skill_"), ~ ifelse(is.na(.x), 0, .x))) %>%
+  select(-job_id)
+
+dim(model_data)
+```
+
+## Exploration
+
+```{r fig-class-dist, fig.cap="Salary disclosure is rare: only 7.55% of postings publish a figure."}
+ggplot(jobs, aes(salary_disclosed, fill = salary_disclosed)) +
+  geom_bar() + theme_minimal() +
+  labs(x = "Salary disclosed?", y = "Postings") +
+  theme(legend.position = "none")
+```
+
+```{r fig-continent, fig.cap="Disclosure rate by continent (regions with >100 postings). North America dominates -- consistent with pay-transparency laws in several US states and Canadian provinces."}
+jobs %>%
+  group_by(continent) %>%
+  summarise(disclosure_rate = mean(salary_disclosed == "yes"), n = n()) %>%
+  filter(n > 100) %>%
+  ggplot(aes(reorder(continent, disclosure_rate), disclosure_rate)) +
+  geom_col(fill = "steelblue") + coord_flip() + theme_minimal() +
+  labs(x = NULL, y = "Share of postings disclosing pay")
+```
+
+```{r fig-country, fig.cap="Disclosure rate for the ten most frequent countries. The US (14.9%) far exceeds every other large market."}
+jobs %>%
+  group_by(country_grp) %>%
+  summarise(disclosure_rate = mean(salary_disclosed == "yes")) %>%
+  ggplot(aes(reorder(country_grp, disclosure_rate), disclosure_rate)) +
+  geom_col(fill = "steelblue") + coord_flip() + theme_minimal() +
+  labs(x = NULL, y = "Share of postings disclosing pay")
+```
+
+```{r fig-platform, fig.cap="Disclosure rate by source ATS platform. The signal is structural: 11 of 20 platforms never expose a salary field at all, while ashby shows pay on 41% of its postings."}
+jobs %>%
+  group_by(source_platform) %>%
+  summarise(disclosure_rate = mean(salary_disclosed == "yes"), n = n()) %>%
+  ggplot(aes(reorder(source_platform, disclosure_rate), disclosure_rate)) +
+  geom_col(fill = "steelblue") + coord_flip() + theme_minimal() +
+  labs(x = NULL, y = "Share of postings disclosing pay")
+```
+
+Two strong signals are immediately visible. First, geography: North
+America discloses at ~14% versus ~0-2% in Asia and the Middle East,
+mirroring where pay-transparency legislation exists. Second -- and even
+sharper -- the **source platform**: 11 of the 20 ATSs never expose a
+salary field in their public data, while ashby, lever, recruitee and
+pinpoint frequently do. Whether a posting discloses pay is thus partly
+determined by which software the employer uses to advertise, a structural
+feature of the data collection rather than purely an employer choice.
+
+## Train/test split
+
+```{r split}
+train_idx <- createDataPartition(model_data$salary_disclosed,
+                                 p = 0.8, list = FALSE)
+train <- model_data[train_idx, ]
+test  <- model_data[-train_idx, ]
+c(train = nrow(train), test = nrow(test))
+```
+
+## Baseline
+
+```{r baseline}
+baseline_acc <- mean(test$salary_disclosed == "no")  # always predict "no"
+baseline_acc
+```
+
+Always predicting "no" already achieves `r round(baseline_acc * 100, 1)`%
+accuracy -- a stark illustration of why raw accuracy alone is misleading
+on imbalanced data. The interesting question is whether models can *rank*
+postings by disclosure probability (AUC) and actually find the rare "yes"
+cases (sensitivity).
+
+## Evaluation metric
+
+ROC-AUC is computed with the Mann-Whitney rank statistic (equivalent to
+the area under the ROC curve), avoiding any extra package dependency:
+
+```{r auc-fn}
+auc_score <- function(prob, truth) {
+  y <- truth == "yes"
+  n1 <- sum(y); n0 <- length(y) - n1
+  r <- rank(prob)
+  (sum(r[y]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+```
+
+## Model 1: logistic regression
+
+A binomial GLM -- the standard linear baseline for a binary outcome. It
+models the log-odds of disclosure as a linear function of the predictors
+and outputs a probability we can rank.
+
+```{r logreg, cache=TRUE}
+fit_lr <- glm(salary_disclosed ~ ., data = train, family = binomial)
+prob_lr <- predict(fit_lr, test, type = "response")
+pred_lr <- factor(ifelse(prob_lr > 0.5, "yes", "no"),
+                  levels = c("no", "yes"))
+cm_lr <- confusionMatrix(pred_lr, test$salary_disclosed,
+                         positive = "yes")
+auc_lr <- auc_score(prob_lr, test$salary_disclosed)
+c(AUC = auc_lr, Accuracy = cm_lr$overall["Accuracy"])
+```
+
+## Model 2: k-nearest neighbours
+
+k-NN classifies a posting by the majority outcome of its *k* closest
+neighbours in scaled feature space; the neighbour vote share doubles as a
+probability for AUC. `caret::train` dummy-encodes the factors, centres and
+scales predictors, and tunes *k* over {5, 11, 21, 31} with 5-fold
+cross-validation.
+
+```{r knn, cache=TRUE}
+ctrl <- trainControl(method = "cv", number = 5, classProbs = TRUE)
+fit_knn <- train(salary_disclosed ~ ., data = train,
+                 method = "knn",
+                 preProcess = c("center", "scale"),
+                 trControl = ctrl,
+                 tuneGrid = data.frame(k = c(5, 11, 21, 31)))
+fit_knn
+prob_knn <- predict(fit_knn, test, type = "prob")[, "yes"]
+pred_knn <- predict(fit_knn, test)
+cm_knn <- confusionMatrix(pred_knn, test$salary_disclosed,
+                          positive = "yes")
+auc_knn <- auc_score(prob_knn, test$salary_disclosed)
+c(AUC = auc_knn, Accuracy = cm_knn$overall["Accuracy"])
+```
+
+## Model 3: random forest
+
+A random forest of 300 trees captures non-linear effects and interactions
+(e.g. platform x country: disclosure may only be possible on platforms
+that expose the field *and* in jurisdictions that require it). Because the
+positive class is rare, `classwt` upweights "yes" so the forest does not
+simply ignore it.
+
+```{r rf, cache=TRUE}
+fit_rf <- randomForest(salary_disclosed ~ ., data = train,
+                       ntree = 300, importance = TRUE,
+                       classwt = c(0.1, 0.9))
+prob_rf <- predict(fit_rf, test, type = "prob")[, "yes"]
+pred_rf <- predict(fit_rf, test)
+cm_rf <- confusionMatrix(pred_rf, test$salary_disclosed,
+                         positive = "yes")
+auc_rf <- auc_score(prob_rf, test$salary_disclosed)
+c(AUC = auc_rf, Accuracy = cm_rf$overall["Accuracy"])
+```
+
+```{r fig-importance, fig.cap="Random forest variable importance (top 15 predictors)."}
+varImpPlot(fit_rf, n.var = 15,
+           main = "Variable importance (top 15)")
+```
+
+# Results
+
+```{r results}
+results <- data.frame(
+  Model = c("Majority baseline", "Logistic regression", "k-NN",
+            "Random forest"),
+  AUC = c(NA, auc_lr, auc_knn, auc_rf),
+  Accuracy = c(baseline_acc,
+               cm_lr$overall["Accuracy"],
+               cm_knn$overall["Accuracy"],
+               cm_rf$overall["Accuracy"]),
+  Sensitivity = c(NA,
+                  cm_lr$byClass["Sensitivity"],
+                  cm_knn$byClass["Sensitivity"],
+                  cm_rf$byClass["Sensitivity"]),
+  Specificity = c(NA,
+                  cm_lr$byClass["Specificity"],
+                  cm_knn$byClass["Specificity"],
+                  cm_rf$byClass["Specificity"]),
+  Balanced_Accuracy = c(NA,
+                        cm_lr$byClass["Balanced Accuracy"],
+                        cm_knn$byClass["Balanced Accuracy"],
+                        cm_rf$byClass["Balanced Accuracy"])
+)
+knitr::kable(results, digits = 3,
+             caption = "Test-set performance (n = 7,249). Sensitivity is on
+             the rare 'yes' (disclosed) class.")
+```
+
+```{r rf-confusion}
+cm_rf$table
+```
+
+The **random forest** achieves the best result on every metric:
+**ROC-AUC `r round(auc_rf, 3)`**, accuracy
+`r round(cm_rf$overall["Accuracy"] * 100, 1)`% and balanced accuracy
+`r round(cm_rf$byClass["Balanced Accuracy"], 3)`. Its sensitivity of
+`r round(cm_rf$byClass["Sensitivity"], 2)` on the rare "yes" class --
+versus `r round(cm_lr$byClass["Sensitivity"], 2)` for logistic regression
+and `r round(cm_knn$byClass["Sensitivity"], 2)` for k-NN -- shows that
+tree-based non-linearities matter here: it recovers 71% of
+salary-disclosing postings while keeping specificity above 96%.
+
+Variable importance confirms the exploratory finding: `source_platform`
+dominates, followed by geography (`country_grp`, `continent`). The
+mechanism is structural -- whether pay can be disclosed at all depends on
+whether the ATS exposes a salary field, and whether it *is* disclosed
+depends heavily on jurisdiction. Role and skill features contribute
+second-order refinements.
+
+# Conclusion
+
+On 36,250 real AI job postings we predicted whether an advertisement
+discloses a salary figure -- a 7.55% prevalence outcome. All three models
+beat the 92.5% majority baseline: logistic regression reached AUC 0.96,
+tuned k-NN 0.94, and a class-weighted random forest **AUC 0.97** with 71%
+sensitivity on the rare positive class. The dominant predictors are the
+source applicant-tracking platform and geography, showing that salary
+disclosure is driven by the interaction of platform data schema and
+pay-transparency legislation far more than by the content of the role.
+
+**Impact.** Any salary analysis of this dataset inherits a severe
+selection mechanism: disclosed salaries come almost exclusively from a
+handful of platforms and jurisdictions. The model quantifies that
+mechanism and could be used to weight or correct salary estimates.
+
+**Limitations.** `source_platform` is partly a proxy for data-collection
+schema rather than employer behaviour -- a posting on a platform with no
+salary field *cannot* disclose, so part of the signal is deterministic by
+construction rather than predictive insight. Labels derive from automated
+extraction and are not yet human-verified; the data are a single snapshot
+(no temporal claims); geographic coverage reflects the 20 source
+platforms, not a census; and threshold-0.5 classification still misses
+~29% of disclosing postings.
+
+**Future work.** Threshold tuning or a precision-recall operating point
+chosen for a downstream use case; gradient boosting (xgboost) for further
+gains; modelling disclosure conditional on platforms that *can* expose
+salary, to isolate the employer/jurisdiction choice from the schema
+constraint; and using predicted disclosure probability to reweight salary
+distributions for less biased market estimates.
+
+# References
+
+- Ahmad, I. (2026). *Global AI Job Market: Real Jobs & Skills* [Data set].
+  Kaggle. CC0 1.0.
+  https://www.kaggle.com/datasets/irfanahmad1/global-ai-job-market-real-jobs-and-skills
+- Stapply Open Job Market Data (source aggregator, CC0 1.0).
+- Irizarry, R. A. *Introduction to Data Science* / HarvardX PH125.9x course
+  materials (methods framework: caret, random forest, k-NN, logistic
+  regression, ROC-AUC).
+- Wickham, H. et al. (2019). Welcome to the Tidyverse. *Journal of Open
+  Source Software*, 4(43), 1686.
+- Breiman, L. (2001). Random Forests. *Machine Learning*, 45(1), 5-32.
